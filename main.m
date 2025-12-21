@@ -32,7 +32,7 @@ end
 
 degree_matrix = diag(sum(adjacency_matrix, 2));
 L = degree_matrix - adjacency_matrix;        % 拉普拉斯矩阵
-L_kron = kron(L, eye(120/n_agents));         % Kronecker积扩展
+L_kron = kron(L, eye(120));         % Kronecker积扩展
 
 %% 3. 生成每个智能体的相机投影矩阵和观测矩阵
 A_cell = cell(1, n_agents);
@@ -95,7 +95,7 @@ figure;
 hold on;
 
 % 绘制三维点云
-scatter3(points_3d(1,:), points_3d(2,:), points_3d(3,:), 50, 'filled', 'b');
+scatter3(points_3d(1,:), points_3d(2,:), points_3d(3,:), 20, 'filled', 'b');
 text(points_3d(1,:), points_3d(2,:), points_3d(3,:), num2str((1:n_points)'), 'FontSize', 8);
 
 % 绘制相机位置和朝向
@@ -131,7 +131,7 @@ view(3);
 %% 生成观测数据并添加噪声
 b_true_cell = cell(1, n_agents);
 b_noisy_cell = cell(1, n_agents);
-noise_level = 0.03;  % 噪声水平
+noise_level = [0.01,0.01,0.3,0.01,0.01];  % 噪声水平
 
 fprintf('生成观测数据...\n');
 for agent = 1:n_agents
@@ -142,7 +142,7 @@ for agent = 1:n_agents
     b_true_cell{agent} = b_true;
     
     % 添加高斯噪声
-    noise = noise_level * randn(size(b_true));
+    noise = noise_level(agent) * randn(size(b_true));
     b_noisy = b_true + noise;
     b_noisy_cell{agent} = b_noisy;
     
@@ -215,11 +215,11 @@ grid on;
 fprintf('\n开始分布式优化...\n');
 
 % 算法参数
-dt = 0.00005;        % 更小的步长
-max_iter = 900000;   % 更多迭代次数
+dt = 0.0001;        % 更小的步长
+max_iter = 250000;   % 更多迭代次数
 u0 = 0.05;          % 平滑参数
-p = 1.5;            % Lp范数的p值
-epsilon = 0.02;     % 约束容忍度
+p = 1.2;            % Lp范数的p值
+epsilon = 30*noise_level;     % 约束容忍度
 
 % 初始化变量
 x_est = zeros(120, n_agents);        % 每个智能体的状态估计
@@ -245,7 +245,7 @@ for iter = 1:max_iter
         grad_G = compute_grad_G(A_i, x_est(:, agent), b_i, u, p);
         
         % 计算约束违反项
-        G_val = compute_G(A_i, x_est(:, agent), b_i, u, p, epsilon);
+        G_val = compute_G(A_i, x_est(:, agent), b_i, u, p, epsilon(agent));
         
         % 计算邻居通信项
         comm_term_x = zeros(120, 1);

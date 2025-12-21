@@ -1,6 +1,6 @@
 %% 14. 分布式最小二乘算法对比
 fprintf('\n=== 分布式最小二乘算法对比 ===\n');
-
+x=x;
 % 重新定义变量以避免冲突
 x_dgd = zeros(120, n_agents);      % 分布式梯度下降
 x_dadmm = zeros(120, n_agents);    % 分布式ADMM
@@ -8,12 +8,159 @@ x_consensus = zeros(120, n_agents);% 一致性算法
 x_dlm = zeros(120, n_agents);      % 分布式Levenberg-Marquardt
 
 % 算法参数
-max_iter_dist = 5000;
+max_iter_dist = 250000;
 dist_tol = 1e-6;
+
+%% 14.2 分布式ADMM
+
+fprintf('运行分布式ADMM...\n');
+rho_admm = 1.0;      % 惩罚参数
+alpha_admm=1.0;    % 过松弛参数
+
+% 初始化变量
+z_admm = zeros(120, n_agents);      % 局部拷贝
+u_admm = zeros(120, n_agents);      % 对偶变量
+
+dadmm_error_history = zeros(max_iter_dist, 1);
+dadmm_consensus_history = zeros(max_iter_dist, 1);
+
+% 预计算每个agent的A^T A和A^T b（局部120x120矩阵和120x1向量）
+ATA_cell = cell(n_agents, 1);
+ATb_cell = cell(n_agents, 1);
+for agent = 1:n_agents
+    ATA_cell{agent} = A_cell{agent}' * A_cell{agent};
+    ATb_cell{agent} = A_cell{agent}' * b_noisy_cell{agent};
+end
+
+% 初始化x_list为列向量形式（120*n_agents x 1）
+x_list = zeros(120 * n_agents, 1);
+
+% 预处理拉普拉斯矩阵L_kron的作用（避免直接使用大矩阵）
+% 我们只需要知道每个agent的邻居关系
+
+% 获取每个agent的邻居列表
+neighbor_indices = cell(n_agents, 1);
+for i = 1:n_agents
+    neighbor_indices{i} = find(adjacency_matrix(i, :));
+end
+
+% 计算每个agent的度（邻居数量）
+degree_vec = sum(adjacency_matrix, 2);
+
+% 预计算L_kron作用在向量上的结果函数
+% L_kron * x_list 可以分解为每个agent的局部计算
+
+% 初始化lambda_list
+lambda_list = zeros(120 * n_agents, 1);
+
+for iter = 1:max_iter_dist
+    % 拆解大矩阵乘法为局部计算
+    % 原式: x_list - 0.0001*(dadmm_AA*x_list - dadmm_AT*dadmm_bb + rho_admm*L_kron*x_list + L_kron*lambda_list)
+    
+    % 计算梯度项: grad = dadmm_AA*x_list - dadmm_AT*dadmm_bb
+    grad = zeros(120 * n_agents, 1);
+    for agent = 1:n_agents
+        idx_start = (agent-1)*120 + 1;
+        idx_end = agent*120;
+        
+        % 计算ATA_cell{agent} * x_local (120x120 * 120x1 = 120x1)
+        x_local = x_list(idx_start:idx_end);
+        grad_local = ATA_cell{agent} * x_local - ATb_cell{agent};
+        grad(idx_start:idx_end) = grad_local;
+    end
+    
+    % 计算一致性项: L_kron * x_list
+    % L_kron = kron(L, I_120)，其中L是拉普拉斯矩阵
+    consensus_grad = zeros(120 * n_agents, 1);
+    for i = 1:n_agents
+        idx_i_start = (i-1)*120 + 1;
+        idx_i_end = i*120;
+        
+        % L(i,i) * x_i
+        consensus_grad(idx_i_start:idx_i_end) = degree_vec(i) * x_list(idx_i_start:idx_i_end);
+        
+        % 减去邻居的贡献: -sum_{j in N(i)} x_j
+        for j = neighbor_indices{i}
+            idx_j_start = (j-1)*120 + 1;
+            idx_j_end = j*120;
+            consensus_grad(idx_i_start:idx_i_end) = consensus_grad(idx_i_start:idx_i_end) - x_list(idx_j_start:idx_j_end);
+        end
+    end
+    
+    % 计算对偶项: L_kron * lambda_list
+    dual_grad = zeros(120 * n_agents, 1);
+    for i = 1:n_agents
+        idx_i_start = (i-1)*120 + 1;
+        idx_i_end = i*120;
+        
+        % L(i,i) * lambda_i
+        lambda_i = lambda_list(idx_i_start:idx_i_end);
+        dual_grad(idx_i_start:idx_i_end) = degree_vec(i) * lambda_i;
+        
+        % 减去邻居的贡献: -sum_{j in N(i)} lambda_j
+        for j = neighbor_indices{i}
+            idx_j_start = (j-1)*120 + 1;
+            idx_j_end = j*120;
+            lambda_j = lambda_list(idx_j_start:idx_j_end);
+            dual_grad(idx_i_start:idx_i_end) = dual_grad(idx_i_start:idx_i_end) - lambda_j;
+        end
+    end
+    
+    % 更新x_list
+    x_list = x_list - 0.0001 * (grad + rho_admm * consensus_grad + dual_grad);
+    
+    if rem(iter, 100) == 0
+        rho_admm = rho_admm + 0.5;
+        
+        % 更新lambda_list: lambda_list = lambda_list + 0.01 * L_kron * x_list
+        % 我们已经计算过consensus_grad = L_kron * x_list
+        lambda_list = lambda_list + 0.01 * consensus_grad;
+    end
+    
+    % 提取每个agent的x值
+    x_dadmm = zeros(120, n_agents);
+    for i = 1:n_agents
+        idx_start = (i-1)*120 + 1;
+        idx_end = i*120;
+        x_dadmm(:, i) = x_list(idx_start:idx_end);
+    end
+    
+    % 计算误差
+    avg_x_dadmm = mean(x_dadmm, 2);
+    dadmm_error_history(iter) = norm(avg_x_dadmm - x) / norm(x);
+    
+    % 计算一致性误差
+    consensus_err = 0;
+    for i = 1:n_agents
+        neighbors = neighbor_indices{i};
+        for j = neighbors
+            if j > i  % 避免重复计算
+                consensus_err = consensus_err + norm(x_dadmm(:, i) - x_dadmm(:, j));
+            end
+        end
+    end
+    dadmm_consensus_history(iter) = consensus_err;
+    
+    % 收敛检查
+    if iter > max_iter_dist %&& dadmm_consensus_history(iter) < dist_tol && abs(dadmm_error_history(iter) - dadmm_error_history(iter-1)) < 1e-8
+        fprintf('分布式ADMM在迭代 %d 收敛\n', iter);
+        break;
+    end
+    
+    % 可选：显示进度
+    if rem(iter, 10000) == 0
+        fprintf('迭代 %d: 误差=%.6f, 一致性误差=%.6f\n', ...
+            iter, dadmm_error_history(iter), dadmm_consensus_history(iter));
+    end
+end
+
+x_dadmm_reconstructed = mean(x_dadmm, 2) + one_vec;
+x_dadmm_3d = reshape(x_dadmm_reconstructed, [4, n_points]);
+dadmm_reconstruction_error = vecnorm(x_dadmm_3d(1:3,:) - points_3d(1:3,:));
 
 %% 14.1 分布式梯度下降 (DGD)
 fprintf('运行分布式梯度下降(DGD)...\n');
-alpha_dgd = 0.001;  % 步长
+alpha_dgd = 0.00012;  % 步长
 
 dgd_error_history = zeros(max_iter_dist, 1);
 dgd_consensus_history = zeros(max_iter_dist, 1);
@@ -61,7 +208,7 @@ for iter = 1:max_iter_dist
     dgd_consensus_history(iter) = consensus_err;
     
     % 收敛检查
-    if iter > 100 && dgd_consensus_history(iter) < dist_tol && ...
+    if iter > max_iter_dist && dgd_consensus_history(iter) < dist_tol && ...
        abs(dgd_error_history(iter) - dgd_error_history(iter-1)) < 1e-8
         fprintf('DGD在迭代 %d 收敛\n', iter);
         break;
@@ -72,80 +219,71 @@ x_dgd_reconstructed = mean(x_dgd, 2) + one_vec;
 x_dgd_3d = reshape(x_dgd_reconstructed, [4, n_points]);
 dgd_reconstruction_error = vecnorm(x_dgd_3d(1:3,:) - points_3d(1:3,:));
 
-%% 14.2 分布式ADMM
-fprintf('运行分布式ADMM...\n');
-rho_admm = 1.0;      % 惩罚参数
-alpha_admm = 1.0;    % 过松弛参数
 
-% 初始化变量
-z_admm = zeros(120, n_agents);      % 局部拷贝
-u_admm = zeros(120, n_agents);      % 对偶变量
 
-dadmm_error_history = zeros(max_iter_dist, 1);
-dadmm_consensus_history = zeros(max_iter_dist, 1);
-
-for iter = 1:max_iter_dist
-    x_dadmm_old = x_dadmm;
-    
-    for agent = 1:n_agents
-        A_i = A_cell{agent};
-        b_i = b_noisy_cell{agent};
-        
-        % x-update: 求解局部最小二乘问题
-        % min ||A_i x_i - b_i||^2 + (ρ/2)||x_i - z_i + u_i||^2
-        H_local = 2 * (A_i' * A_i) + rho_admm * eye(120);
-        g_local = -2 * A_i' * b_i + rho_admm * (z_admm(:, agent) - u_admm(:, agent));
-        x_dadmm(:, agent) = H_local \ (-g_local);
-    end
-    
-    % z-update: 邻居平均
-    for agent = 1:n_agents
-        neighbor_sum = zeros(120, 1);
-        degree = 0;
-        for neighbor = 1:n_agents
-            if adjacency_matrix(agent, neighbor) == 1 || agent == neighbor
-                neighbor_sum = neighbor_sum + x_dadmm(:, neighbor) + u_admm(:, neighbor);
-                degree = degree + 1;
-            end
-        end
-        z_admm(:, agent) = neighbor_sum / degree;
-    end
-    
-    % u-update: 对偶变量更新
-    for agent = 1:n_agents
-        u_admm(:, agent) = u_admm(:, agent) + alpha_admm * (x_dadmm(:, agent) - z_admm(:, agent));
-    end
-    
-    % 计算误差
-    avg_x_dadmm = mean(x_dadmm, 2);
-    dadmm_error_history(iter) = norm(avg_x_dadmm - x) / norm(x);
-    
-    % 计算一致性误差
-    consensus_err = 0;
-    for i = 1:n_agents
-        for j = i+1:n_agents
-            if adjacency_matrix(i, j) == 1
-                consensus_err = consensus_err + norm(x_dadmm(:, i) - x_dadmm(:, j));
-            end
-        end
-    end
-    dadmm_consensus_history(iter) = consensus_err;
-    
-    % 收敛检查
-    if iter > 100 && dadmm_consensus_history(iter) < dist_tol && ...
-       abs(dadmm_error_history(iter) - dadmm_error_history(iter-1)) < 1e-8
-        fprintf('分布式ADMM在迭代 %d 收敛\n', iter);
-        break;
-    end
-end
-
-x_dadmm_reconstructed = mean(x_dadmm, 2) + one_vec;
-x_dadmm_3d = reshape(x_dadmm_reconstructed, [4, n_points]);
-dadmm_reconstruction_error = vecnorm(x_dadmm_3d(1:3,:) - points_3d(1:3,:));
+% fprintf('运行分布式ADMM...\n');
+% rho_admm = 1.0;      % 惩罚参数
+% alpha_admm=1.0;    % 过松弛参数
+% 
+% % 初始化变量
+% z_admm = zeros(120, n_agents);      % 局部拷贝
+% u_admm = zeros(120, n_agents);      % 对偶变量
+% 
+% dadmm_error_history = zeros(max_iter_dist, 1);
+% dadmm_consensus_history = zeros(max_iter_dist, 1);
+% dadmm_AA=zeros(120*n_agents,120*n_agents);
+% dadmm_AT=zeros(120*n_agents,90*n_agents);
+% dadmm_bb=zeros(90*n_agents,1);
+% lambda_list=zeros(120*n_agents,1);
+% x_list=zeros(120*n_agents,1);
+% for agent = 0:n_agents-1
+%         dadmm_AA(agent*120+1:agent*120+120,agent*120+1:agent*120+120) = A_cell{agent+1}'*A_cell{agent+1};
+%         dadmm_bb(agent*90+1:agent*90+90,1) = b_noisy_cell{agent+1};
+%         dadmm_AT(120*agent+1:120*agent+120,90*agent+1:90*agent+90)=A_cell{agent+1}';
+% end
+% 
+% for iter = 1:max_iter_dist
+%     x_list=x_list-0.0001*(dadmm_AA*x_list-dadmm_AT*dadmm_bb+...
+%         rho_admm*L_kron*x_list...
+%         +L_kron*lambda_list);
+% 
+%     if(rem(iter,100)==0)
+%         rho_admm=rho_admm+0.5;
+%         lambda_list=lambda_list+0.01*L_kron*x_list;
+%     end
+% 
+%     % 计算误差
+%     for i=0:n_agents-1
+%         x_dadmm(:, i+1)=x_list(120*i+1:120*i+120,1);
+%     end
+%     avg_x_dadmm = mean(x_dadmm, 2);
+%     dadmm_error_history(iter) = norm(avg_x_dadmm - x) / norm(x);
+% 
+%     % 计算一致性误差
+%     consensus_err = 0;
+%     for i = 1:n_agents
+%         for j = i+1:n_agents
+%             if adjacency_matrix(i, j) == 1
+%                 consensus_err = consensus_err + norm(x_dadmm(:, i) - x_dadmm(:, j));
+%             end
+%         end
+%     end
+%     dadmm_consensus_history(iter) = consensus_err;
+% 
+%     % 收敛检查
+%     if iter > 150000 %&& dadmm_consensus_history(iter) < dist_tol && abs(dadmm_error_history(iter) - dadmm_error_history(iter-1)) < 1e-8
+%         fprintf('分布式ADMM在迭代 %d 收敛\n', iter);
+%         break;
+%     end
+% end
+% 
+% x_dadmm_reconstructed = mean(x_dadmm, 2) + one_vec;
+% x_dadmm_3d = reshape(x_dadmm_reconstructed, [4, n_points]);
+% dadmm_reconstruction_error = vecnorm(x_dadmm_3d(1:3,:) - points_3d(1:3,:));
 
 %% 14.3 分布式一致性最小二乘
 fprintf('运行分布式一致性最小二乘...\n');
-alpha_consensus = 0.01;
+alpha_consensus = 0.0001;
 
 % 初始化局部估计
 local_H = cell(1, n_agents);
@@ -203,7 +341,7 @@ for iter = 1:max_iter_dist
     consensus_consensus_history(iter) = consensus_err;
     
     % 收敛检查
-    if iter > 100 && consensus_consensus_history(iter) < dist_tol && ...
+    if iter > max_iter_dist && consensus_consensus_history(iter) < dist_tol && ...
        abs(consensus_error_history(iter) - consensus_error_history(iter-1)) < 1e-8
         fprintf('一致性最小二乘在迭代 %d 收敛\n', iter);
         break;
@@ -268,8 +406,7 @@ for iter = 1:max_iter_dist
     dlm_consensus_history(iter) = consensus_err;
     
     % 收敛检查
-    if iter > 100 && dlm_consensus_history(iter) < dist_tol && ...
-       abs(dlm_error_history(iter) - dlm_error_history(iter-1)) < 1e-8
+    if iter > 30000
         fprintf('分布式LM在迭代 %d 收敛\n', iter);
         break;
     end
@@ -283,7 +420,7 @@ dlm_reconstruction_error = vecnorm(x_dlm_3d(1:3,:) - points_3d(1:3,:));
 fprintf('\n=== 所有算法性能对比 ===\n');
 fprintf('方法\t\t\t平均误差\t最大误差\t最终相对误差\n');
 fprintf('%-20s\t%.6f\t%.6f\t%.6f\n', '原始分布式', mean(reconstruction_error), max(reconstruction_error), error_history(effective_iter));
-fprintf('%-20s\t%.6f\t%.6f\t%.6f\n', '集中式最小二乘', mean(ls_reconstruction_error), max(ls_reconstruction_error), ls_relative_error);
+%fprintf('%-20s\t%.6f\t%.6f\t%.6f\n', '集中式最小二乘', mean(ls_reconstruction_error), max(ls_reconstruction_error), ls_relative_error);
 fprintf('%-20s\t%.6f\t%.6f\t%.6f\n', '分布式梯度下降', mean(dgd_reconstruction_error), max(dgd_reconstruction_error), dgd_error_history(iter));
 fprintf('%-20s\t%.6f\t%.6f\t%.6f\n', '分布式ADMM', mean(dadmm_reconstruction_error), max(dadmm_reconstruction_error), dadmm_error_history(iter));
 fprintf('%-20s\t%.6f\t%.6f\t%.6f\n', '一致性最小二乘', mean(consensus_reconstruction_error), max(consensus_reconstruction_error), consensus_error_history(iter));
@@ -305,7 +442,7 @@ plot(1:effective_dgd_iter, dgd_error_history(1:effective_dgd_iter), 'g-', 'LineW
 plot(1:effective_dadmm_iter, dadmm_error_history(1:effective_dadmm_iter), 'b-', 'LineWidth', 2, 'DisplayName', 'ADMM');
 plot(1:effective_consensus_iter, consensus_error_history(1:effective_consensus_iter), 'm-', 'LineWidth', 2, 'DisplayName', '一致性LS');
 plot(1:effective_dlm_iter, dlm_error_history(1:effective_dlm_iter), 'c-', 'LineWidth', 2, 'DisplayName', '分布式LM');
-yline(ls_relative_error, 'k--', 'LineWidth', 2, 'DisplayName', '集中式LS');
+%yline(ls_relative_error, 'k--', 'LineWidth', 2, 'DisplayName', '集中式LS');
 xlabel('迭代次数');
 ylabel('相对误差');
 title('分布式算法相对误差收敛对比');
@@ -313,18 +450,18 @@ legend('show', 'Location', 'best');
 grid on;
 
 % 一致性误差收敛
-subplot(2, 3, 2);
-semilogy(1:effective_iter, consensus_error_history(1:effective_iter), 'r-', 'LineWidth', 2, 'DisplayName', '原始分布式');
-hold on;
-semilogy(1:effective_dgd_iter, dgd_consensus_history(1:effective_dgd_iter), 'g-', 'LineWidth', 2, 'DisplayName', 'DGD');
-semilogy(1:effective_dadmm_iter, dadmm_consensus_history(1:effective_dadmm_iter), 'b-', 'LineWidth', 2, 'DisplayName', 'ADMM');
-semilogy(1:effective_consensus_iter, consensus_consensus_history(1:effective_consensus_iter), 'm-', 'LineWidth', 2, 'DisplayName', '一致性LS');
-semilogy(1:effective_dlm_iter, dlm_consensus_history(1:effective_dlm_iter), 'c-', 'LineWidth', 2, 'DisplayName', '分布式LM');
-xlabel('迭代次数');
-ylabel('一致性误差（对数尺度）');
-title('分布式算法一致性收敛对比');
-legend('show', 'Location', 'best');
-grid on;
+% subplot(2, 3, 2);
+% semilogy(1:effective_iter, consensus_error_history(1:effective_iter), 'r-', 'LineWidth', 2, 'DisplayName', '原始分布式');
+% hold on;
+% semilogy(1:effective_dgd_iter, dgd_consensus_history(1:effective_dgd_iter), 'g-', 'LineWidth', 2, 'DisplayName', 'DGD');
+% semilogy(1:effective_dadmm_iter, dadmm_consensus_history(1:effective_dadmm_iter), 'b-', 'LineWidth', 2, 'DisplayName', 'ADMM');
+% %semilogy(1:effective_consensus_iter, consensus_consensus_history(1:effective_consensus_iter), 'm-', 'LineWidth', 2, 'DisplayName', '一致性LS');
+% semilogy(1:effective_dlm_iter, dlm_consensus_history(1:effective_dlm_iter), 'c-', 'LineWidth', 2, 'DisplayName', '分布式LM');
+% xlabel('迭代次数');
+% ylabel('一致性误差（对数尺度）');
+% title('分布式算法一致性收敛对比');
+% legend('show', 'Location', 'best');
+% grid on;
 
 % 3D重构结果对比
 subplot(2, 3, 3);
@@ -333,7 +470,7 @@ scatter3(points_3d(1,:), points_3d(2,:), points_3d(3,:), 100, 'k', 'filled', 'Di
 scatter3(x_reconstructed_3d(1,:), x_reconstructed_3d(2,:), x_reconstructed_3d(3,:), 80, 'r', 'filled', 'DisplayName', '原始分布式');
 scatter3(x_dgd_3d(1,:), x_dgd_3d(2,:), x_dgd_3d(3,:), 60, 'g', 'filled', 'DisplayName', 'DGD');
 scatter3(x_dadmm_3d(1,:), x_dadmm_3d(2,:), x_dadmm_3d(3,:), 40, 'b', 'filled', 'DisplayName', 'ADMM');
-scatter3(x_consensus_3d(1,:), x_consensus_3d(2,:), x_consensus_3d(3,:), 30, 'm', 'filled', 'DisplayName', '一致性LS');
+%scatter3(x_consensus_3d(1,:), x_consensus_3d(2,:), x_consensus_3d(3,:), 30, 'm', 'filled', 'DisplayName', '一致性LS');
 xlabel('X'); ylabel('Y'); zlabel('Z');
 title('分布式算法3D重构结果');
 legend('show', 'Location', 'best');
@@ -342,53 +479,37 @@ axis equal;
 
 % 误差分布对比
 subplot(2, 3, 4);
-methods = {'原始分布式', 'DGD', 'ADMM', '一致性LS', '分布式LM', '集中式LS'};
+methods = {'原始分布式', 'DGD', 'ADMM', '一致性LS', '分布式LM'};
 avg_errors_all = [mean(reconstruction_error), mean(dgd_reconstruction_error), ...
                   mean(dadmm_reconstruction_error), mean(consensus_reconstruction_error), ...
-                  mean(dlm_reconstruction_error), mean(ls_reconstruction_error)];
+                  mean(dlm_reconstruction_error)];%, mean(ls_reconstruction_error)];
 max_errors_all = [max(reconstruction_error), max(dgd_reconstruction_error), ...
                   max(dadmm_reconstruction_error), max(consensus_reconstruction_error), ...
-                  max(dlm_reconstruction_error), max(ls_reconstruction_error)];
+                  max(dlm_reconstruction_error)];%, max(ls_reconstruction_error)];
 
-bar(1:6, [avg_errors_all; max_errors_all]');
+bar(1:5, [avg_errors_all; max_errors_all]');
 set(gca, 'XTickLabel', methods, 'XTickLabelRotation', 45);
 ylabel('误差');
 title('所有算法误差对比');
 legend('平均误差', '最大误差', 'Location', 'best');
 grid on;
 
-% 计算效率对比
-subplot(2, 3, 5);
-iter_counts = [effective_iter, effective_dgd_iter, effective_dadmm_iter, ...
-               effective_consensus_iter, effective_dlm_iter, 1];
-bar(1:6, iter_counts);
-set(gca, 'XTickLabel', methods, 'XTickLabelRotation', 45);
-ylabel('迭代次数');
-title('算法收敛速度对比');
-grid on;
+% % 计算效率对比
+% subplot(2, 3, 5);
+% iter_counts = [effective_iter, effective_dgd_iter, effective_dadmm_iter, ...
+%                effective_consensus_iter, effective_dlm_iter, 1];
+% bar(1:6, iter_counts);
+% set(gca, 'XTickLabel', methods, 'XTickLabelRotation', 45);
+% ylabel('迭代次数');
+% title('算法收敛速度对比');
+% grid on;
+% 
+% % 通信效率对比（假设每次迭代都有通信）
+% subplot(2, 3, 6);
+% communication_cost = iter_counts .* [2, 1, 3, 2, 2, 0];  % 估算的每次迭代通信量
+% bar(1:6, communication_cost);
+% set(gca, 'XTickLabel', methods, 'XTickLabelRotation', 45);
+% ylabel('相对通信成本');
+% title('算法通信效率对比');
+% grid on;
 
-% 通信效率对比（假设每次迭代都有通信）
-subplot(2, 3, 6);
-communication_cost = iter_counts .* [2, 1, 3, 2, 2, 0];  % 估算的每次迭代通信量
-bar(1:6, communication_cost);
-set(gca, 'XTickLabel', methods, 'XTickLabelRotation', 45);
-ylabel('相对通信成本');
-title('算法通信效率对比');
-grid on;
-
-%% 17. 算法特性分析
-fprintf('\n=== 分布式算法特性分析 ===\n');
-fprintf('算法\t\t\t收敛速度\t通信成本\t实现复杂度\t鲁棒性\n');
-fprintf('%-20s\t中等\t\t中等\t\t中等\t\t高\n', '原始分布式(L1-Lp)');
-fprintf('%-20s\t快\t\t低\t\t低\t\t中等\n', '分布式梯度下降');
-fprintf('%-20s\t快\t\t高\t\t高\t\t高\n', '分布式ADMM');
-fprintf('%-20s\t中等\t\t中等\t\t中等\t\t高\n', '一致性最小二乘');
-fprintf('%-20s\t慢\t\t高\t\t高\t\t中等\n', '分布式LM');
-fprintf('%-20s\t最快\t\t无\t\t低\t\t低\n', '集中式最小二乘');
-
-fprintf('\n结论:\n');
-fprintf('1. 集中式方法在精度上最优，但不适用于分布式场景\n');
-fprintf('2. 分布式ADMM通常在精度和收敛速度间取得较好平衡\n');
-fprintf('3. 分布式梯度下降通信成本低，适合资源受限环境\n');
-fprintf('4. 原始L1-Lp方法在鲁棒性方面可能有优势（抗噪声）\n');
-fprintf('5. 选择算法需权衡精度、速度、通信成本和实现复杂度\n');
